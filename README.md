@@ -12,3 +12,30 @@ python3 demo.py
 ```
 
 演示先看到较快源无法放行结果，慢源推进后收到计数 2、合计 12，随后看到过时事件被拒绝。
+
+## 源切换与容量
+
+传 `pending_limit` 开启交接模式（容量 1–65,536，最多 32 个源）。`handoff(source, generation, cut)` 把该源最新代次的右端定在 `cut`，返回下一代编号；切点及之后、旧代次已接收的事件当场撤销。旧代次仍可补送 `cut` 之前的事件，直到它的水位到 `cut`；新代次从 `cut` 起接收，水位不得低于 `cut`。`add` / `advance` 都用关键字参数 `generation` 指定代次。
+
+容量按 `(源, 代次, 时刻, 键)` 槽计；槽满时已有槽仍可写，新槽抛 `BufferFull`。被拒的调用不改变状态，调用方可先 `advance` 交付窗口释放容量再重试，或先让旧代次水位到切点使其结束。
+
+```python
+from windows import BufferFull, Windows
+
+w = Windows(["west", "east"], 10, pending_limit=4)
+w.add("west", 4, "jobs", 11)
+w.add("west", 16, "jobs", 13)
+w.advance("west", 20)
+w.add("east", 2, "jobs", 5)
+w.advance("east", 4)
+gen = w.handoff("east", 0, 6)               # 返回 1，切点后的旧事件当场撤销
+w.add("east", 6, "jobs", 7, generation=gen) # 槽满后已有槽仍可写
+try:
+    w.add("west", 20, "jobs", 99)           # 新槽 → BufferFull
+except BufferFull:
+    pass
+w.advance("east", 10)                       # 旧代次水位到切点后结束
+w.advance("east", 10, generation=gen)       # 所有源连续进度到 10 → 交付 [0,10)
+w.advance("east", 10, generation=gen)       # 已交付的窗口不会重复输出
+w.add("west", 20, "jobs", 99)               # 容量已随交付释放，重试成功
+```
