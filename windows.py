@@ -33,6 +33,14 @@ class Window:
     total: int
 
 
+@dataclass(frozen=True)
+class DeliveryBatch:
+    """An immutable, receipt-stamped group of sealed rows handed downstream."""
+
+    receipt: int
+    rows: tuple
+
+
 class _Generation:
     __slots__ = ("number", "left", "right", "watermark", "ended", "slots")
 
@@ -59,7 +67,7 @@ class _Source:
 
 
 class Windows:
-    def __init__(self, sources, width, *, pending_limit=None):
+    def __init__(self, sources, width, *, pending_limit=None, delivery_limit=None):
         names = tuple(sources)
         if (not names or any(not isinstance(name, str) or not name for name in names)
                 or len(set(names)) != len(names)):
@@ -69,14 +77,20 @@ class Windows:
         self.width = width
 
         if pending_limit is None:
+            if delivery_limit is not None:
+                raise ValueError("delivery_limit requires a valid pending_limit")
             # Original mode: one implicit generation per source, no handoff.
             self._handoff = False
+            self._delivery = False
             self._marks = dict.fromkeys(names)
             self._pending = {}
             return
 
         if type(pending_limit) is not int or not 1 <= pending_limit <= 65536:
             raise ValueError("pending_limit must be an integer from 1 to 65536")
+        if delivery_limit is not None and (
+                type(delivery_limit) is not int or not 1 <= delivery_limit <= 65536):
+            raise ValueError("delivery_limit must be an integer from 1 to 65536")
         if len(names) > 32:
             raise ValueError("at most 32 sources are supported in handoff mode")
 
@@ -88,6 +102,20 @@ class Windows:
         self._window_slots = {}   # window start -> set of slots
         self._heap = []           # window starts that have pending data
         self._frontier = None
+
+        self._delivery = delivery_limit is not None
+        if not self._delivery:
+            return
+        self._delivery_limit = delivery_limit
+        # Sealed rows are retained until polled.  Entries keep their keys in
+        # sorted order and the input slots backing every key so poll can release
+        # exactly the capacity the handed-out rows occupy.
+        self._ready = {}           # start -> [sorted keys, index, keymap, slotmap]
+        self._ready_heap = []      # window starts with sealed, unclaimed rows
+        self._ready_count = 0      # sealed, unclaimed rows in total
+        self._batches = {}         # receipt -> unacknowledged DeliveryBatch
+        self._issued = 0           # highest receipt ever issued
+        self._unacked_rows = 0     # rows held by unacknowledged batches
 
     # ------------------------------------------------------------------
     # Public API
@@ -191,6 +219,9 @@ class Windows:
             gen.ended = True
         self._recompute(src)
         self._frontier = self._compute_frontier()
+        if self._delivery:
+            self._seal()
+            return ()
         return self._deliver()
 
     def handoff(self, source, generation, cut):
@@ -227,8 +258,65 @@ class Windows:
         src.latest = number
         self._recompute(src)
         self._frontier = self._compute_frontier()
+        if self._delivery:
+            self._seal()
         # Handoff itself never returns windows; the next advance does.
         return number
+
+    def poll(self, max_rows):
+        if not getattr(self, "_delivery", False):
+            raise ValueError("poll requires delivery_limit")
+        if type(max_rows) is not int or not 1 <= max_rows <= 65536:
+            raise ValueError("max_rows must be an integer from 1 to 65536")
+        available = self._delivery_limit - self._unacked_rows
+        take = min(max_rows, available, self._ready_count)
+        if take <= 0:
+            return None
+
+        rows = []
+        for _ in range(take):
+            start = self._ready_heap[0]
+            entry = self._ready[start]
+            keys, index, keymap, slotmap = entry
+            key = keys[index]
+            count, total = keymap[key]
+            rows.append(Window(start, start + self.width, key, count, total))
+            entry[1] = index + 1
+            self._ready_count -= 1
+            del keymap[key]
+            self._release_slots(slotmap.pop(key, ()))
+            if index + 1 == len(keys):
+                del self._ready[start]
+                heapq.heappop(self._ready_heap)
+
+        self._issued += 1
+        receipt = self._issued
+        batch = DeliveryBatch(receipt, tuple(rows))
+        self._batches[receipt] = batch
+        self._unacked_rows += take
+        return batch
+
+    def retry(self, receipt):
+        if not getattr(self, "_delivery", False):
+            raise ValueError("retry requires delivery_limit")
+        if type(receipt) is not int or receipt <= 0:
+            raise ValueError("receipt must be a positive integer")
+        if receipt > self._issued:
+            raise KeyError(receipt)
+        return self._batches.get(receipt)
+
+    def ack(self, receipt):
+        if not getattr(self, "_delivery", False):
+            raise ValueError("ack requires delivery_limit")
+        if type(receipt) is not int or receipt <= 0:
+            raise ValueError("receipt must be a positive integer")
+        if receipt > self._issued:
+            raise KeyError(receipt)
+        batch = self._batches.pop(receipt, None)
+        if batch is None:
+            return False
+        self._unacked_rows -= len(batch.rows)
+        return True
 
     # ------------------------------------------------------------------
     # Internals
@@ -316,6 +404,44 @@ class Windows:
                 if not window_slots and start not in self._windows:
                     del self._window_slots[start]
         gen.slots = None
+
+    def _seal(self):
+        """Move every window the frontier has closed into the ready queue.
+
+        Sealed rows keep their backing input slots until ``poll`` hands them
+        out, so an unclaimed row still consumes ``pending_limit`` capacity.
+        """
+        frontier = self._frontier
+        if frontier is None:
+            return
+        heap = self._heap
+        while heap:
+            start = heap[0]
+            if start not in self._windows:
+                heapq.heappop(heap)
+                continue
+            if start + self.width > frontier:
+                break
+            heapq.heappop(heap)
+            keymap = self._windows.pop(start)
+            slotmap = {}
+            for slot in self._window_slots.pop(start, ()):
+                slotmap.setdefault(slot[3], set()).add(slot)
+                gen = self._sources[slot[0]].generations.get(slot[1])
+                if gen is not None and gen.slots is not None:
+                    gen.slots.discard(slot)
+            keys = sorted(keymap)
+            self._ready[start] = [keys, 0, keymap, slotmap]
+            heapq.heappush(self._ready_heap, start)
+            self._ready_count += len(keys)
+
+    def _release_slots(self, slots):
+        for slot in slots:
+            if self._slots.pop(slot, None) is None:
+                continue
+            gen = self._sources[slot[0]].generations.get(slot[1])
+            if gen is not None and gen.slots is not None:
+                gen.slots.discard(slot)
 
     def _deliver(self):
         frontier = self._frontier

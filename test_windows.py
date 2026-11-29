@@ -4,6 +4,7 @@ import unittest
 
 from windows import (
     BufferFull,
+    DeliveryBatch,
     HandoffLimit,
     InactiveGeneration,
     LateEvent,
@@ -353,6 +354,213 @@ class HandoffSemanticsTest(unittest.TestCase):
         with self.assertRaises(InactiveGeneration):
             w.handoff("west", 1, 5)
 
+
+class DeliveryAcceptanceTest(unittest.TestCase):
+    def test_batched_delivery_full_scenario(self):
+        w = Windows(["west", "east"], 10, pending_limit=6, delivery_limit=2)
+
+        # Six slots: [0,10) a from two west slots (2 and 5), b from one (11);
+        # [10,20) c from two west slots (13 and 17); [20,30) d from one (19).
+        w.add("west", 1, "a", 2)
+        w.add("west", 2, "a", 5)
+        w.add("west", 3, "b", 11)
+        w.add("west", 13, "c", 13)
+        w.add("west", 17, "c", 17)
+        w.add("west", 20, "d", 19)
+        self.assertEqual(w.advance("west", 20), ())
+        self.assertEqual(w.advance("east", 10), ())
+
+        # One row of a is claimable; claiming it releases both of its slots.
+        first = w.poll(1)
+        self.assertIsInstance(first, DeliveryBatch)
+        self.assertEqual(first.receipt, 1)
+        self.assertEqual(first.rows, (Window(0, 10, "a", 2, 7),))
+        w.add("east", 11, "x", 1)
+        w.add("east", 12, "y", 2)
+        with self.assertRaises(BufferFull) as full:
+            w.add("east", 28, "z", 3)      # rejected third new slot
+        print(f"满载拒绝: {full.exception}")
+
+        # Claiming b releases its slot, so the same third slot retries fine.
+        second = w.poll(1)
+        self.assertEqual(second.receipt, 2)
+        self.assertEqual(second.rows, (Window(0, 10, "b", 1, 11),))
+        w.add("east", 28, "z", 3)          # retry of the rejected slot
+        self.assertEqual(w._ready_count, 0)
+
+        # Both batches unconfirmed: east reaching 20 seals [10,20), but the
+        # delivery budget is spent, so nothing is claimable and the watermark
+        # pledge still takes effect.
+        self.assertEqual(w.advance("east", 20), ())
+        self.assertIsNone(w.poll(1))
+        with self.assertRaises(LateEvent) as late:
+            w.add("east", 19, "q", 1)
+        print(f"迟到拒绝: {late.exception}")
+        with self.assertRaises(BufferFull):
+            w.add("east", 20, "q", 1)
+
+        # Handoff at 25 revokes east's unsealed contribution at 28; a new
+        # generation refills at 27 with other values, loading the buffer again.
+        self.assertEqual(w.handoff("east", 0, 25), 1)
+        # Revoking tick 28 frees one slot; the new generation refills it once.
+        w.add("east", 27, "s", 9, generation=1)
+        with self.assertRaises(BufferFull):
+            w.add("east", 27, "t", 10, generation=1)
+        self.assertEqual(w.advance("east", 27, generation=1), ())
+
+        # Ack only the second batch: the first is still resendable verbatim and
+        # its unclaimed slots keep the input buffer full.
+        self.assertTrue(w.ack(second.receipt))
+        self.assertEqual(w.retry(first.receipt), first)
+        print(f"补发首批: {w.retry(first.receipt)}")
+        with self.assertRaises(BufferFull):
+            w.add("east", 20, "q", 1)
+
+        # Next claim: one c row (count 2, total 30) fits the freed budget.
+        # Handing it out releases both of c's slots, so tick 20 succeeds.
+        third = w.poll(1)
+        self.assertEqual(third.rows, (Window(10, 20, "c", 2, 30),))
+        print(f"c 交付: {third.rows}")
+        w.add("east", 20, "q", 1)
+        self.assertFalse(w.ack(second.receipt))
+
+        # Complete both sources to 30: gen 0 must reach its cut, then gen 1.
+        self.assertEqual(w.advance("west", 30), ())
+        self.assertEqual(w.advance("east", 25), ())
+        self.assertEqual(w.advance("east", 30, generation=1), ())
+
+        # Confirm the batches still in flight, then drain the rest in order.
+        self.assertTrue(w.ack(first.receipt))
+        self.assertTrue(w.ack(third.receipt))
+        self.assertIsNone(w.retry(first.receipt))
+
+        rest = []
+        while True:
+            batch = w.poll(2)
+            if batch is None:
+                break
+            rest.extend(batch.rows)
+            self.assertTrue(w.ack(batch.receipt))
+        print(f"末窗交付: {rest}")
+        self.assertEqual(rest, [
+            Window(10, 20, "x", 1, 1),
+            Window(10, 20, "y", 1, 2),
+            Window(20, 30, "d", 1, 19),
+            Window(20, 30, "q", 1, 1),
+            Window(20, 30, "s", 1, 9),
+        ])
+        self.assertNotIn("z", [row.key for row in rest])
+        self.assertNotIn(99, [row.total for row in rest])
+        self.assertIsNone(w.poll(1))
+
+    def test_poll_prefix_budget_and_out_of_order_ack(self):
+        w = Windows(["s"], 10, pending_limit=20, delivery_limit=3)
+        for key, tick in [("b", 1), ("a", 2), ("c", 12), ("a", 11)]:
+            w.add("s", tick, key, 1)
+        w.advance("s", 20)
+        # Prefix order is (start, key); budget caps the batch at 3 rows.
+        batch = w.poll(99)
+        self.assertEqual(batch.receipt, 1)
+        self.assertEqual([(r.start, r.key) for r in batch.rows],
+                         [(0, "a"), (0, "b"), (10, "a")])
+        self.assertIsNone(w.poll(1))          # budget fully spent
+        # Retrying consumes no budget and keeps the same content.
+        self.assertEqual(w.retry(1), batch)
+        self.assertIsNone(w.poll(1))
+        # Acknowledgements may arrive out of order.
+        self.assertTrue(w.ack(1))
+        self.assertFalse(w.ack(1))
+        self.assertIsNone(w.retry(1))
+        second = w.poll(1)
+        self.assertEqual(second.receipt, 2)    # receipts still consecutive
+        self.assertEqual(second.rows, (Window(10, 20, "c", 1, 1),))
+        self.assertIsNone(w.poll(1))
+        self.assertTrue(w.ack(2))
+        # A rejected poll never consumes a receipt or changes capacity.
+        with self.assertRaises(ValueError):
+            w.poll(0)
+        with self.assertRaises(KeyError):
+            w.retry(99)
+        self.assertIsNone(w.poll(1))
+
+    def test_delivery_validation(self):
+        with self.assertRaises(ValueError):
+            Windows(["s"], 10, delivery_limit=1)
+        with self.assertRaises(ValueError):
+            Windows(["s"], 10, pending_limit=2, delivery_limit=0)
+        with self.assertRaises(ValueError):
+            Windows(["s"], 10, pending_limit=2, delivery_limit=True)
+        for w in (Windows(["s"], 10), Windows(["s"], 10, pending_limit=2)):
+            for call in (lambda: w.poll(1), lambda: w.retry(1), lambda: w.ack(1)):
+                with self.assertRaises(ValueError):
+                    call()
+        d = Windows(["s"], 10, pending_limit=2, delivery_limit=2)
+        for bad in (True, 0, -1, 65_537, 1.5, "1"):
+            with self.assertRaises(ValueError):
+                d.poll(bad)
+        for bad in (True, 0, -1, 1.5, "1"):
+            with self.assertRaises(ValueError):
+                d.retry(bad)
+            with self.assertRaises(ValueError):
+                d.ack(bad)
+        for never in (1, 2, 65_537):
+            with self.assertRaises(KeyError):
+                d.retry(never)
+            with self.assertRaises(KeyError):
+                d.ack(never)
+
+    def test_large_key_batch_delivered_once_in_order(self):
+        w = Windows(["s"], 10, pending_limit=32_768, delivery_limit=1)
+        for i in range(32_767, -1, -1):
+            w.add("s", i % 10, f"k{i:05d}", i)
+        w.advance("s", 10)
+        received = []
+        start = time.perf_counter()
+        while True:
+            batch = w.poll(1)
+            if batch is None:
+                break
+            received.extend(batch.rows)
+            w.ack(batch.receipt)
+        elapsed = time.perf_counter() - start
+        self.assertLess(elapsed, 8.0)
+        keys = [row.key for row in received]
+        self.assertEqual(len(keys), 32_768)
+        self.assertEqual(keys, sorted(keys))
+        self.assertEqual(len(set(keys)), 32_768)
+        print(f"32,768 行交付耗时 {elapsed:.3f}s")
+
+    def test_long_lived_batch_history_stays_bounded(self):
+        # One tiny operator: the first batch stays unconfirmed, while 40,000
+        # single-row windows are advanced, claimed and acknowledged in turn.
+        w = Windows(["s"], 1, pending_limit=2, delivery_limit=2)
+        w.add("s", 0, "k", 1)
+        w.advance("s", 1)
+        first = w.poll(1)
+        self.assertEqual(first, DeliveryBatch(1, (Window(0, 1, "k", 1, 1),)))
+
+        tracemalloc.start()
+        try:
+            baseline = tracemalloc.get_traced_memory()[0]
+            last = None
+            for tick in range(1, 40_001):
+                if last is not None:
+                    self.assertTrue(w.ack(last.receipt))
+                w.add("s", tick, "k", 1)
+                w.advance("s", tick + 1)
+                last = w.poll(1)
+                self.assertIsNotNone(last)
+            self.assertIsNone(w.poll(1))
+            self.assertTrue(w.ack(last.receipt))
+            current = tracemalloc.get_traced_memory()[0]
+        finally:
+            tracemalloc.stop()
+
+        self.assertLess(current - baseline, 1024 * 1024)
+        self.assertEqual(w.retry(first.receipt), first)   # first batch verbatim
+        self.assertIsNone(w.retry(last.receipt))          # latest acked batch
+        self.assertFalse(w.ack(last.receipt))
+        self.assertTrue(w.ack(first.receipt))
 
 if __name__ == "__main__":
     unittest.main()
