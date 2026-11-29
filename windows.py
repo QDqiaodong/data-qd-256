@@ -1,6 +1,7 @@
-"""Multi-source tumbling windows driven by event-time completeness."""
+"""Multi-source tumbling and activity-gap session windows driven by event time."""
 
 import heapq
+import random
 from dataclasses import dataclass
 
 
@@ -39,6 +40,266 @@ class DeliveryBatch:
 
     receipt: int
     rows: tuple
+
+
+class SessionFull(Exception):
+    """A new session would exceed the operator's open-session budget."""
+
+
+def _recompute_progress(src):
+    """Recompute contiguous completed progress for one source."""
+    progress = None
+    for gen in src.intervals:
+        if gen.left is None:
+            # Generation 0 owns everything below its right end.  Until it
+            # reports, the source has no usable watermark at all.
+            if gen.watermark is None:
+                progress = None
+                break
+            progress = gen.watermark
+        else:
+            if progress is None:
+                progress = gen.left
+            proof = gen.left if gen.watermark is None else gen.watermark
+            if proof < gen.left:
+                proof = gen.left
+            progress = proof
+        if gen.right is not None:
+            if progress >= gen.right:
+                # The interval is complete, but its watermark proves
+                # nothing about the following interval.
+                progress = gen.right
+                continue
+            break
+        break
+
+    src.progress = progress
+    if progress is not None:
+        intervals = src.intervals
+        while intervals:
+            first = intervals[0]
+            if first.right is None or first.right > progress:
+                break
+            intervals.pop(0)
+            if src.generations.get(first.number) is first:
+                del src.generations[first.number]
+    return progress
+
+
+def _frontier_of(sources):
+    frontier = None
+    for src in sources.values():
+        progress = src.progress
+        if progress is None:
+            return None
+        if frontier is None or progress < frontier:
+            frontier = progress
+    return frontier
+
+
+class _Treap:
+    """Randomized BST keyed by integer ticks.
+
+    Split/merge based; every mutation is O(depth) with logarithmic expected
+    depth, so bridging two long sessions never scans either of them.
+    """
+
+    __slots__ = ("key", "left", "right", "priority",
+                 "count", "total", "acount", "atotal", "payload")
+
+    def __init__(self, key, rng, payload=None):
+        self.key = key
+        self.left = None
+        self.right = None
+        self.priority = rng.getrandbits(64)
+        self.count = 0
+        self.total = 0
+        self.acount = 0
+        self.atotal = 0
+        self.payload = payload
+
+    def _pull(self):
+        self.acount = self.count
+        self.atotal = self.total
+        if self.left is not None:
+            self.acount += self.left.acount
+            self.atotal += self.left.atotal
+        if self.right is not None:
+            self.acount += self.right.acount
+            self.atotal += self.right.atotal
+
+    @staticmethod
+    def split(root, key):
+        """Split into (<= key, > key)."""
+        if root is None:
+            return None, None
+        if root.key <= key:
+            left, right = _Treap.split(root.right, key)
+            root.right = left
+            root._pull()
+            return root, right
+        left, right = _Treap.split(root.left, key)
+        root.left = right
+        root._pull()
+        return left, root
+
+    @staticmethod
+    def merge(left, right):
+        if left is None:
+            return right
+        if right is None:
+            return left
+        if left.priority > right.priority:
+            left.right = _Treap.merge(left.right, right)
+            left._pull()
+            return left
+        right.left = _Treap.merge(left, right.left)
+        right._pull()
+        return right
+
+    @staticmethod
+    def minimum(root):
+        if root is None:
+            return None
+        while root.left is not None:
+            root = root.left
+        return root
+
+    @staticmethod
+    def find(root, key):
+        while root is not None:
+            if key == root.key:
+                return root
+            root = root.left if key < root.key else root.right
+        return None
+
+    @staticmethod
+    def insert(root, node):
+        left, right = _Treap.split(root, node.key)
+        # node.key is absent; the > key half cannot hold an equal key.
+        return _Treap.merge(_Treap.merge(left, node), right)
+
+    @staticmethod
+    def erase(root, key):
+        if root is None:
+            return None
+        if key == root.key:
+            return _Treap.merge(root.left, root.right)
+        if key < root.key:
+            root.left = _Treap.erase(root.left, key)
+        else:
+            root.right = _Treap.erase(root.right, key)
+        root._pull()
+        return root
+
+    @staticmethod
+    def floor(root, key):
+        """Greatest node whose key <= key, or None."""
+        best = None
+        while root is not None:
+            if root.key <= key:
+                best = root
+                root = root.right
+            else:
+                root = root.left
+        return best
+
+    @staticmethod
+    def ceiling(root, key):
+        """Smallest node whose key >= key, or None."""
+        best = None
+        while root is not None:
+            if root.key >= key:
+                best = root
+                root = root.left
+            else:
+                root = root.right
+        return best
+
+    @staticmethod
+    def prefix(root, key):
+        """Aggregate (count, total) over all nodes with tick <= key."""
+        count = total = 0
+        while root is not None:
+            if key < root.key:
+                root = root.left
+            elif key == root.key:
+                count += root.count
+                total += root.total
+                if root.left is not None:
+                    count += root.left.acount
+                    total += root.left.atotal
+                return count, total
+            else:
+                if root.left is not None:
+                    count += root.left.acount
+                    total += root.left.atotal
+                count += root.count
+                total += root.total
+                root = root.right
+        return count, total
+
+    @staticmethod
+    def range_sum(root, lo, hi):
+        """Aggregate over nodes with lo <= tick <= hi (both inclusive)."""
+        count_hi, total_hi = _Treap.prefix(root, hi)
+        count_lo, total_lo = _Treap.prefix(root, lo - 1)
+        return count_hi - count_lo, total_hi - total_lo
+
+    @staticmethod
+    def walk_in_range(root, lo, hi):
+        """Yield nodes with lo <= key <= hi in ascending order (iterative)."""
+        stack = []
+        node = root
+        while stack or node is not None:
+            if node is not None:
+                if node.key < lo:
+                    node = node.right
+                else:
+                    stack.append(node)
+                    node = node.left
+            else:
+                node = stack.pop()
+                if node.key > hi:
+                    return
+                yield node
+                node = node.right
+
+    @staticmethod
+    def bump_path(root, key, delta_count, delta_total):
+        """Adjust subtree aggregates along the search path to key."""
+        node = root
+        while node is not None:
+            node.acount += delta_count
+            node.atotal += delta_total
+            if key == node.key:
+                return
+            node = node.left if key < node.key else node.right
+
+
+class _Session:
+    """A live (unsealed) session of one key."""
+
+    __slots__ = ("start", "end", "count", "total", "cand")
+
+    def __init__(self, start, end, count, total):
+        self.start = start
+        self.end = end
+        self.count = count
+        self.total = total
+        # Key of this session's node in the global sealing-candidate treap.
+        self.cand = None
+
+
+class _KeyState:
+    __slots__ = ("ticks", "sessions")
+
+    def __init__(self):
+        # Tick treap: node key = tick, node count/total aggregate that tick,
+        # payload = set of backing slots.
+        self.ticks = None
+        # Session treap: node key = session start, payload = _Session.
+        self.sessions = None
 
 
 class _Generation:
@@ -328,52 +589,10 @@ class Windows:
 
     def _recompute(self, src):
         """Recompute contiguous completed progress for one source."""
-        progress = None
-        for gen in src.intervals:
-            if gen.left is None:
-                # Generation 0 owns everything below its right end.  Until it
-                # reports, the source has no usable watermark at all.
-                if gen.watermark is None:
-                    progress = None
-                    break
-                progress = gen.watermark
-            else:
-                if progress is None:
-                    progress = gen.left
-                proof = gen.left if gen.watermark is None else gen.watermark
-                if proof < gen.left:
-                    proof = gen.left
-                progress = proof
-            if gen.right is not None:
-                if progress >= gen.right:
-                    # The interval is complete, but its watermark proves
-                    # nothing about the following interval.
-                    progress = gen.right
-                    continue
-                break
-            break
-
-        src.progress = progress
-        if progress is not None:
-            intervals = src.intervals
-            while intervals:
-                first = intervals[0]
-                if first.right is None or first.right > progress:
-                    break
-                intervals.pop(0)
-                if src.generations.get(first.number) is first:
-                    del src.generations[first.number]
-        return progress
+        return _recompute_progress(src)
 
     def _compute_frontier(self):
-        frontier = None
-        for src in self._sources.values():
-            progress = src.progress
-            if progress is None:
-                return None
-            if frontier is None or progress < frontier:
-                frontier = progress
-        return frontier
+        return _frontier_of(self._sources)
 
     def _revoke(self, gen, cut):
         """Drop the handed-off generation's events at or after cut."""
@@ -467,3 +686,492 @@ class Windows:
                 if gen is not None and gen.slots is not None:
                     gen.slots.discard(slot)
         return tuple(delivered)
+
+
+class _ReadyRow:
+    """A sealed, not yet claimed output row plus its backing input slots."""
+
+    __slots__ = ("order", "window", "slots")
+
+    def __init__(self, window, slots):
+        self.order = (window.end, window.start, window.key)
+        self.window = window
+        self.slots = tuple(slots)
+
+    def __lt__(self, other):
+        return self.order < other.order
+
+
+class SessionWindows:
+    """Session windows keyed by inactivity gaps rather than fixed widths.
+
+    For every key, distinct event ticks belong to one session while adjacent
+    ticks differ by at most ``gap`` (the relation is transitive, so out-of
+    order events can bridge two sessions).  A session ends at its last tick
+    plus ``gap + 1`` and is sealed once every source's continuous progress
+    reaches that end.  Sealed rows never reopen: any later accepted event is
+    at or past the global frontier and therefore starts a new session.
+    """
+
+    def __init__(self, sources, gap, *, pending_limit, open_limit, delivery_limit):
+        names = tuple(sources)
+        if (not names or any(not isinstance(name, str) or not name for name in names)
+                or len(set(names)) != len(names)):
+            raise ValueError("sources must have unique nonempty names")
+        if type(gap) is not int or not 1 <= gap <= 1_000_000:
+            raise ValueError("gap must be an integer from 1 to 1000000")
+        if type(pending_limit) is not int or not 1 <= pending_limit <= 65_536:
+            raise ValueError("pending_limit must be an integer from 1 to 65536")
+        if type(open_limit) is not int or not 1 <= open_limit <= 65_536:
+            raise ValueError("open_limit must be an integer from 1 to 65536")
+        if type(delivery_limit) is not int or not 1 <= delivery_limit <= 65_536:
+            raise ValueError("delivery_limit must be an integer from 1 to 65536")
+        if len(names) > 32:
+            raise ValueError("at most 32 sources are supported")
+
+        self.gap = gap
+        self._pending_limit = pending_limit
+        self._open_limit = open_limit
+        self._delivery_limit = delivery_limit
+        self._sources = {name: _Source() for name in names}
+        self._rng = random.Random(0x5E5510)
+
+        self._slots = {}            # slot -> [count, total]
+        self._keys = {}             # key -> _KeyState
+        self._open_count = 0        # live (unsealed) sessions across all keys
+        # Candidate treap keyed by (end, seq), one node per live session, so
+        # killed sessions are removed explicitly instead of lingering until
+        # the frontier catches up.  payload = (key, _Session).
+        self._candidates = None
+        self._candidate_seq = 0
+
+        self._ready_heap = []       # _ReadyRow ordered by (end, start, key)
+        self._ready_count = 0       # sealed, unclaimed rows in total
+        self._batches = {}          # receipt -> unacknowledged DeliveryBatch
+        self._issued = 0            # highest receipt ever issued
+        self._unacked_rows = 0      # rows held by unacknowledged batches
+        self._frontier = None
+
+    # ------------------------------------------------------------------
+    # Public API
+
+    def add(self, source, tick, key, value, *, generation=0):
+        src = self._sources[source]
+        self._check_generation(generation)
+        gen = src.generations.get(generation)
+        if gen is None or gen.ended:
+            raise InactiveGeneration(f"{source}: generation {generation} is not active")
+        if type(tick) is not int or type(value) is not int or not isinstance(key, str) or not key:
+            raise ValueError("expected integer tick and value and a nonempty key")
+        if gen.left is not None and tick < gen.left:
+            raise OutsideGeneration(
+                f"{source}: generation {generation} starts at {gen.left}, got {tick}")
+        if gen.right is not None and tick >= gen.right:
+            raise OutsideGeneration(
+                f"{source}: generation {generation} ends at {gen.right}, got {tick}")
+        if gen.watermark is not None and tick < gen.watermark:
+            raise LateEvent(
+                f"{source}: generation {generation} event {tick} precedes "
+                f"watermark {gen.watermark}")
+
+        slot = (source, generation, tick, key)
+        entry = self._slots.get(slot)
+        if entry is not None:
+            # An existing slot stays an exact overlay: no session structure,
+            # slot count or open-session count changes.
+            entry[0] += 1
+            entry[1] += value
+            state = self._keys[key]
+            tick_node = _Treap.find(state.ticks, tick)
+            tick_node.count += 1
+            tick_node.total += value
+            _Treap.bump_path(state.ticks, tick, 1, value)
+            _Treap.floor(state.sessions, tick).payload.count += 1
+            _Treap.floor(state.sessions, tick).payload.total += value
+            return
+
+        if len(self._slots) >= self._pending_limit:
+            raise BufferFull(
+                f"pending limit {self._pending_limit} reached; existing slots still accept events")
+
+        key_existed = key in self._keys
+        state = self._keys.get(key)
+        if state is None:
+            state = _KeyState()
+            touched = 0
+        elif _Treap.find(state.ticks, tick) is not None:
+            # The tick already exists: another slot merely overlays it, so no
+            # session structure changes and no open session is added.
+            touched = 1
+        else:
+            touched_sessions = set()
+            left = _Treap.floor(state.ticks, tick - 1)
+            if left is not None and tick - left.key <= self.gap:
+                touched_sessions.add(_Treap.floor(state.sessions, left.key).payload)
+            right = _Treap.ceiling(state.ticks, tick + 1)
+            if right is not None and right.key - tick <= self.gap:
+                touched_sessions.add(_Treap.floor(state.sessions, right.key).payload)
+            touched = len(touched_sessions)
+
+        # A brand new tick creates one session minus every session it joins.
+        # While a handoff has left the count temporarily over the limit, only
+        # inputs that would increase it further are rejected; zero-delta fills
+        # and extensions stay allowed.
+        open_delta = 1 - touched
+        if open_delta > 0 and self._open_count + open_delta > self._open_limit:
+            if not key_existed:
+                self._keys.pop(key, None)
+            raise SessionFull(
+                f"open limit {self._open_limit} reached; filling, extending or "
+                f"joining existing sessions stays allowed")
+
+        self._slots[slot] = [1, value]
+        if gen.slots is not None:
+            gen.slots.add(slot)
+
+        tick_node = _Treap.find(state.ticks, tick)
+        if tick_node is not None:
+            # Another (source, generation) already owns this exact tick: the
+            # new slot overlays it without adding a distinct tick, so the
+            # session structure stays untouched.
+            tick_node.payload.add(slot)
+            tick_node.count += 1
+            tick_node.total += value
+            _Treap.bump_path(state.ticks, tick, 1, value)
+            session = _Treap.floor(state.sessions, tick).payload
+            session.count += 1
+            session.total += value
+            if not key_existed:
+                self._keys[key] = state
+            return
+
+        if not key_existed:
+            self._keys[key] = state
+        tick_node = _Treap(tick, self._rng)
+        tick_node.count = tick_node.acount = 1
+        tick_node.total = tick_node.atotal = value
+        tick_node.payload = {slot}
+        state.ticks = _Treap.insert(state.ticks, tick_node)
+
+        left = _Treap.floor(state.ticks, tick - 1)
+        right = _Treap.ceiling(state.ticks, tick + 1)
+        joins_left = left is not None and tick - left.key <= self.gap
+        joins_right = right is not None and right.key - tick <= self.gap
+        left_session = _Treap.floor(state.sessions, left.key).payload \
+            if joins_left else None
+        right_session = _Treap.floor(state.sessions, right.key).payload \
+            if joins_right else None
+
+        if not joins_left and not joins_right:
+            session = _Session(tick, tick + self.gap + 1, 1, value)
+            self._open_count += 1
+            self._add_candidate(key, session)
+            state.sessions = _Treap.insert(
+                state.sessions, self._session_node(session.start, session))
+            return
+
+        if joins_left and joins_right and left_session is not right_session:
+            # One new tick bridges two previously separate sessions.
+            state.sessions = _Treap.erase(state.sessions, left_session.start)
+            state.sessions = _Treap.erase(state.sessions, right_session.start)
+            self._remove_candidate(left_session)
+            self._remove_candidate(right_session)
+            merged = _Session(left_session.start, right_session.end,
+                              left_session.count + right_session.count + 1,
+                              left_session.total + right_session.total + value)
+            self._open_count -= 1
+            self._add_candidate(key, merged)
+            state.sessions = _Treap.insert(
+                state.sessions, self._session_node(merged.start, merged))
+            return
+
+        # The tick attaches to a single existing session.
+        session = left_session if joins_left else right_session
+        new_start = session.start if joins_left else tick
+        new_end = max(session.end, tick + self.gap + 1)
+        if new_start == session.start and new_end == session.end:
+            session.count += 1
+            session.total += value
+            return
+        state.sessions = _Treap.erase(state.sessions, session.start)
+        self._remove_candidate(session)
+        extended = _Session(new_start, new_end,
+                            session.count + 1, session.total + value)
+        self._add_candidate(key, extended)
+        state.sessions = _Treap.insert(
+            state.sessions, self._session_node(extended.start, extended))
+
+    def advance(self, source, watermark, *, generation=0):
+        src = self._sources[source]
+        self._check_generation(generation)
+        gen = src.generations.get(generation)
+        if gen is None or gen.ended:
+            raise InactiveGeneration(f"{source}: generation {generation} is not active")
+        if type(watermark) is not int:
+            raise ValueError("watermarks must be nondecreasing integer ticks")
+        if gen.left is not None and watermark < gen.left:
+            raise ValueError(
+                f"{source}: generation {generation} watermark {watermark} is below its start {gen.left}")
+        if gen.watermark is not None and watermark < gen.watermark:
+            raise ValueError("watermarks must be nondecreasing integer ticks")
+        gen.watermark = watermark
+        if gen.right is not None and watermark >= gen.right:
+            gen.ended = True
+        _recompute_progress(src)
+        self._frontier = _frontier_of(self._sources)
+        self._seal()
+        return ()
+
+    def handoff(self, source, generation, cut):
+        src = self._sources[source]
+        self._check_generation(generation)
+        if type(cut) is not int:
+            raise ValueError("cut must be an integer event time")
+        gen = src.generations.get(generation)
+        if gen is None or gen.ended:
+            raise InactiveGeneration(f"{source}: generation {generation} is not active")
+        if generation != src.latest:
+            raise ValueError("handoff must target the latest generation")
+        if gen.left is not None and cut <= gen.left:
+            raise ValueError(
+                f"{source}: cut {cut} must be greater than generation start {gen.left}")
+        if gen.watermark is not None and cut < gen.watermark:
+            raise ValueError(
+                f"{source}: cut {cut} precedes generation watermark {gen.watermark}")
+        if len(src.intervals) >= 8:
+            raise HandoffLimit(
+                f"{source}: {len(src.intervals)} unconfirmed intervals already retained")
+
+        gen.right = cut
+        if gen.watermark is not None and gen.watermark >= cut:
+            gen.ended = True
+        self._revoke(gen, cut)
+
+        number = generation + 1
+        successor = _Generation(number, cut, None, None)
+        src.generations[number] = successor
+        src.intervals.append(successor)
+        src.latest = number
+        _recompute_progress(src)
+        self._frontier = _frontier_of(self._sources)
+        self._seal()
+        return number
+
+    def poll(self, max_rows):
+        if type(max_rows) is not int or not 1 <= max_rows <= 65_536:
+            raise ValueError("max_rows must be an integer from 1 to 65536")
+        available = self._delivery_limit - self._unacked_rows
+        take = min(max_rows, available, self._ready_count)
+        if take <= 0:
+            return None
+
+        rows = []
+        for _ in range(take):
+            ready = heapq.heappop(self._ready_heap)
+            self._ready_count -= 1
+            rows.append(ready.window)
+            for slot in ready.slots:
+                if self._slots.pop(slot, None) is None:
+                    continue
+                owner = self._sources[slot[0]].generations.get(slot[1])
+                if owner is not None and owner.slots is not None:
+                    owner.slots.discard(slot)
+
+        self._issued += 1
+        receipt = self._issued
+        batch = DeliveryBatch(receipt, tuple(rows))
+        self._batches[receipt] = batch
+        self._unacked_rows += take
+        return batch
+
+    def retry(self, receipt):
+        if type(receipt) is not int or receipt <= 0:
+            raise ValueError("receipt must be a positive integer")
+        if receipt > self._issued:
+            raise KeyError(receipt)
+        return self._batches.get(receipt)
+
+    def ack(self, receipt):
+        if type(receipt) is not int or receipt <= 0:
+            raise ValueError("receipt must be a positive integer")
+        if receipt > self._issued:
+            raise KeyError(receipt)
+        batch = self._batches.pop(receipt, None)
+        if batch is None:
+            return False
+        self._unacked_rows -= len(batch.rows)
+        return True
+
+    # ------------------------------------------------------------------
+    # Internals
+
+    @staticmethod
+    def _check_generation(generation):
+        if type(generation) is not int or generation < 0:
+            raise ValueError("generation must be a nonnegative integer")
+
+    def _session_node(self, start, session):
+        node = _Treap(start, self._rng)
+        node.payload = session
+        return node
+
+    def _add_candidate(self, key, session):
+        self._candidate_seq += 1
+        cand = (session.end, self._candidate_seq)
+        session.cand = cand
+        node = _Treap(cand, self._rng, (key, session))
+        self._candidates = _Treap.insert(self._candidates, node)
+
+    def _remove_candidate(self, session):
+        cand = session.cand
+        if cand is not None:
+            self._candidates = _Treap.erase(self._candidates, cand)
+            session.cand = None
+
+    def _replace_session(self, state, key, old, new):
+        """Swap one live session object for another with changed bounds."""
+        state.sessions = _Treap.erase(state.sessions, old.start)
+        self._remove_candidate(old)
+        self._add_candidate(key, new)
+        state.sessions = _Treap.insert(
+            state.sessions, self._session_node(new.start, new))
+
+    def _revoke(self, gen, cut):
+        """Drop the handed-off generation's events at or after cut."""
+        slots = gen.slots
+        if not slots:
+            gen.slots = None
+            return
+        for slot in list(slots):
+            if slot[2] < cut:
+                continue
+            entry = self._slots.pop(slot, None)
+            if entry is None:
+                continue
+            _, _, tick, key = slot
+            state = self._keys[key]
+            tick_node = _Treap.find(state.ticks, tick)
+            tick_node.payload.discard(slot)
+            tick_node.count -= entry[0]
+            tick_node.total -= entry[1]
+            _Treap.bump_path(state.ticks, tick, -entry[0], -entry[1])
+            if not tick_node.payload:
+                state.ticks = _Treap.erase(state.ticks, tick)
+                # Repair rebuilds every affected session aggregate from the
+                # treap, so it already reflects this removal.
+                self._repair_after_drop(key, state, tick)
+            else:
+                # Another (source, generation) still owns the tick: the
+                # session structure is unchanged but its aggregate shrinks.
+                session = _Treap.floor(state.sessions, tick).payload
+                session.count -= entry[0]
+                session.total -= entry[1]
+        gen.slots = None
+
+    def _repair_after_drop(self, key, state, tick):
+        """Rebuild the local sessions of ``key`` after removing ``tick``."""
+        old = _Treap.floor(state.sessions, tick).payload
+        prev = _Treap.floor(state.ticks, tick - 1)
+        nxt = _Treap.ceiling(state.ticks, tick + 1)
+        in_prev = prev is not None and prev.key >= old.start
+        in_next = nxt is not None and nxt.key < old.end
+
+        if not in_prev and not in_next:
+            # The removed tick carried the whole session.
+            state.sessions = _Treap.erase(state.sessions, old.start)
+            self._remove_candidate(old)
+            self._open_count -= 1
+            if state.ticks is None:
+                del self._keys[key]
+            return
+
+        old_last = old.end - self.gap - 1
+        if in_prev and in_next and nxt.key - prev.key <= self.gap:
+            # One session survives; only the bounds at the removed end move.
+            new_start = old.start
+            new_last = old_last if tick != old_last else prev.key
+            if new_start == old.start and new_last == old_last:
+                old.count, old.total = _Treap.range_sum(
+                    state.ticks, new_start, new_last)
+                return
+            count, total = _Treap.range_sum(state.ticks, new_start, new_last)
+            self._replace_session(
+                state, key, old,
+                _Session(new_start, new_last + self.gap + 1, count, total))
+            return
+
+        if in_prev and in_next:
+            # The removed tick was the sole bridge: split into two sessions.
+            state.sessions = _Treap.erase(state.sessions, old.start)
+            self._remove_candidate(old)
+            self._open_count += 1
+            lc, lt = _Treap.range_sum(state.ticks, old.start, prev.key)
+            left_session = _Session(old.start, prev.key + self.gap + 1, lc, lt)
+            self._add_candidate(key, left_session)
+            state.sessions = _Treap.insert(
+                state.sessions, self._session_node(left_session.start, left_session))
+            rc, rt = _Treap.range_sum(state.ticks, nxt.key, old_last)
+            right_session = _Session(nxt.key, old.end, rc, rt)
+            self._add_candidate(key, right_session)
+            state.sessions = _Treap.insert(
+                state.sessions, self._session_node(right_session.start, right_session))
+            return
+
+        # Only one side survives: the session shrinks at one end.
+        if in_prev:
+            new_start, new_last = old.start, prev.key
+        else:
+            new_start, new_last = nxt.key, old_last
+        count, total = _Treap.range_sum(state.ticks, new_start, new_last)
+        self._replace_session(
+            state, key, old,
+            _Session(new_start, new_last + self.gap + 1, count, total))
+
+    def _seal(self):
+        """Move every session the frontier has closed into the ready queue.
+
+        Sealed rows keep their backing input slots until ``poll`` hands them
+        out, so an unclaimed row still consumes ``pending_limit`` capacity.
+        """
+        frontier = self._frontier
+        if frontier is None:
+            return
+        candidates = self._candidates
+        while candidates is not None:
+            node = _Treap.minimum(candidates)   # smallest (end, seq)
+            end, _seq = node.key
+            if end > frontier:
+                break
+            key, session = node.payload
+            self._candidates = candidates = _Treap.erase(candidates, node.key)
+            session.cand = None
+            state = self._keys.get(key)
+            if state is None:
+                continue
+            owner_node = _Treap.find(state.sessions, session.start)
+            if owner_node is None or owner_node.payload is not session:
+                continue
+            # This live session really closes now.
+            state.sessions = _Treap.erase(state.sessions, session.start)
+            self._open_count -= 1
+            last = end - self.gap - 1
+            backing = set()
+            for tick_node in _Treap.walk_in_range(state.ticks, session.start, last):
+                backing.update(tick_node.payload)
+            state.ticks = self._erase_range(state.ticks, session.start, last)
+            if state.ticks is None:
+                del self._keys[key]
+            for slot in backing:
+                owner = self._sources[slot[0]].generations.get(slot[1])
+                if owner is not None and owner.slots is not None:
+                    owner.slots.discard(slot)
+            window = Window(session.start, end, key, session.count, session.total)
+            heapq.heappush(self._ready_heap, _ReadyRow(window, backing))
+            self._ready_count += 1
+
+    def _erase_range(self, root, lo, hi):
+        left, rest = _Treap.split(root, lo - 1)
+        _middle, right = _Treap.split(rest, hi)
+        # The detached treap is garbage collected together with its payload
+        # sets; the slots themselves survive in the ready row.
+        return _Treap.merge(left, right)

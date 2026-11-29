@@ -68,3 +68,43 @@ w.retry(first.receipt) is first   # True，内容与批号不变，额度与槽�
 
 采集端在交付堵塞时仍可继续 `add` / `advance`：即使交付额度用光，`advance` 也照常记录水位承诺。但已封窗而未被 `poll` 领走的行，其背后的输入槽仍计入 `pending_limit`，所以堵塞的下游不会把有界输入缓冲变成无界待发送队列；`poll` 只释放本次交付各行所占的槽，同窗其余键继续占槽，直到被领走。确认批次本身不释放输入槽，也不会暗中领取后续结果。
 
+## 活动间隙会话
+
+`SessionWindows(sources, gap, *, pending_limit, open_limit, delivery_limit)` 不再按固定宽度切窗，而是按同一键相邻事件时刻的间隙划分：相邻时刻相差不超过 `gap`（含传递连接）的事件属于同一会话。会话 `Window.start` 取首个事件时刻，`end` 取最后一个事件时刻加 `gap + 1`，计数与合计覆盖会话内全部事件。`gap` 为 1–1,000,000 的整数，`open_limit` 为 1–65,536 的整数，二者与其余额度一样拒绝布尔值。乱序事件可以把两段已有的会话连成一段；交接撤销切点及之后的旧代事件，若被撤销的是唯一连接槽，剩余事件会重新拆成相应会话。只有所有源的连续完整进度都到达某个会话的 `end` 时才封存它，封存后内容固定、不会重开。
+
+`open_limit` 限制整个实例尚未封存的会话数，与按 `(源, 代次, 时刻, 键)` 计的输入槽额度 `pending_limit` 相互独立：先做完全部旧的输入校验，再按 `pending_limit` 检查新槽，最后才判断新增事件是否会让开放会话数超 `open_limit`。向已有槽叠加事件、延伸或连接现有会话都不会增加开放会话数；只有真正新开一段会话且超额时才抛 `SessionFull`，被拒调用不留下任何输入或额度变动。交接拆开会话可能暂时超过 `open_limit`，此时仍接受不增加开放会话数的输入，直到封存重新腾出余量。
+
+```python
+from windows import BufferFull, SessionFull, SessionWindows
+
+w = SessionWindows(["west", "east"], 4,
+                   pending_limit=6, open_limit=2, delivery_limit=1)
+w.add("west", 1, "k", 2)
+w.add("west", 9, "k", 3)          # 1 与 9 相差 8 > gap，已有两段开放会话
+
+try:
+    w.add("east", 7, "y", 11)     # y 会新开第三段开放会话，超过 open_limit
+except SessionFull as error:
+    print(f"开放会话已满，先不接入新键: {error}")
+
+# 只在已有会话里补事件：占输入槽，但不增加开放会话数。
+for tick, value in ((2, 1), (3, 1), (10, 1), (11, 1)):
+    w.add("west", tick, "k", value)
+
+try:
+    w.add("east", 16, "q", 1)     # 新槽受 pending_limit 约束
+except BufferFull as error:
+    print(f"输入槽已满，推进水位封存并领取后再重试: {error}")
+
+w.advance("west", 16)
+w.advance("east", 16)             # 交付堵塞时进度与封存照常进行，返回 ()
+while True:
+    batch = w.poll(1)             # 按 (end, start, key) 领取已封存行
+    if batch is None:
+        break
+    w.ack(batch.receipt)          # 领取即释放该行输入槽，确认只还交付额度
+w.add("east", 16, "q", 1)         # 时刻等于水位仍可接收，被拒输入重试成功
+```
+
+`add` / `advance` / `handoff` / `poll` / `retry` / `ack` 的签名、`generation` 关键字、槽身份、代次区间、迟到与错误分类、连续批号、补发和乱序确认都与 `Windows` 的交接/交付模式一致。每个活跃算子的存储只随有效槽数、未确认行数和各源现存代次上限增长；同一槽内的事件条数、已封存会话和空水位推进都不会随历史累积。
+
